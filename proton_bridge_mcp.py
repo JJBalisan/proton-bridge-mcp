@@ -745,19 +745,27 @@ class SendCalendarInviteInput(_Base):
     uid: Optional[str] = Field(
         default=None,
         description=(
-            "Stable event identifier. Omit to mint a new one for a new event. "
-            "To update or cancel, pass the UID returned by the original send."
+            "Stable event identifier; omit to mint one. Re-sending a UID does "
+            "NOT update the event in Proton -- it creates a duplicate (verified "
+            "2026-09-22). Editing and deleting are manual in Proton Calendar."
         ),
     )
     sequence: int = Field(
         default=0, ge=0,
-        description="Revision counter. Must strictly increase for a client to accept a change.",
-    )
-    method: Literal["REQUEST", "PUBLISH", "CANCEL"] = Field(
-        default="REQUEST",
         description=(
-            "REQUEST offers RSVP controls; PUBLISH is a plain add-to-calendar "
-            "import; CANCEL withdraws a previously sent UID."
+            "Revision counter. Well-formed but inert against Proton, which "
+            "only accepts PUBLISH and treats every import as a new event."
+        ),
+    )
+    method: Literal["PUBLISH", "REQUEST", "CANCEL"] = Field(
+        default="PUBLISH",
+        description=(
+            "PUBLISH is the only method Proton accepts from your own address: "
+            "it renders an 'Add to Proton Calendar' button. REQUEST and CANCEL "
+            "both fail with 'Invalid response' -- Proton routes any scheduling "
+            "method into its RSVP-reply handler when the sender matches an "
+            "attendee, and never evaluates the method itself (verified "
+            "2026-09-22). They are retained only in case Proton changes."
         ),
     )
     save_to_sent: bool = Field(default=True)
@@ -917,9 +925,9 @@ def _build_ics(*, organizer: str, summary: str, start: str, end: Optional[str],
                reminder_minutes: Optional[int]) -> str:
     """Render a single-VEVENT calendar object.
 
-    UID is caller-supplied so updates and cancellations address the same
-    event; DTSTAMP is regenerated per send and SEQUENCE must increase for a
-    client to accept a revision.
+    UID is caller-supplied and DTSTAMP is regenerated per send. SEQUENCE is
+    emitted per RFC 5545 but Proton ignores it: PUBLISH carries no revision
+    contract, so each import is a new event regardless.
     """
     lines: List[str] = [
         "BEGIN:VCALENDAR",
@@ -981,6 +989,22 @@ def _build_ics(*, organizer: str, summary: str, start: str, end: Optional[str],
 
     lines += ["END:VEVENT", "END:VCALENDAR"]
     return "\r\n".join(_ics_fold(ln) for ln in lines) + "\r\n"
+
+
+def _calendar_next_step(method: str) -> str:
+    """Accurate post-send guidance. Only PUBLISH does anything in Proton."""
+    if method == "PUBLISH":
+        return (
+            "Open the message in Proton Mail and click 'Add to Proton Calendar'. "
+            "Nothing lands on the calendar until that button is clicked. The event "
+            "cannot later be updated or removed by re-sending this UID -- edits and "
+            "deletions are manual in Proton Calendar."
+        )
+    return (
+        f"METHOD:{method} is expected to fail: Proton shows 'Invalid response' for "
+        "scheduling methods sent from your own address, and no calendar controls "
+        "appear. Re-send with method='PUBLISH' to create the event."
+    )
 
 
 def _build_calendar_email(*, sender: str, subject: str, body_text: str,
@@ -1506,13 +1530,19 @@ async def proton_send_email(params: SendEmailInput, ctx: Context) -> str:
                  "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
 )
 async def proton_send_calendar_invite(params: SendCalendarInviteInput, ctx: Context) -> str:
-    """Mail an iCalendar invite to your own address so Proton can add it.
+    """Mail an iCalendar event to your own address so Proton can add it.
 
     Proton Calendar exposes no CalDAV endpoint, so this is the only write
     path that does not involve a reverse-engineered API: the event travels
-    as a text/calendar part, and Proton Mail renders the controls that put
-    it on the calendar. The recipient is forced to the operator's own
-    address -- this tool cannot invite anyone else.
+    as a text/calendar part, and Proton Mail renders an "Add to Proton
+    Calendar" button. The recipient is forced to the operator's own address
+    -- this tool cannot invite anyone else.
+
+    CREATE-ONLY. Proton accepts METHOD:PUBLISH and nothing else from your
+    own address, and a PUBLISH import is always a new event: re-sending a
+    UID duplicates rather than updates. Editing and deleting are manual in
+    Proton Calendar. For real CRUD you need a client that drives Proton's
+    private API with client-side PGP, which this server deliberately is not.
     """
     if not params.acknowledged:
         await ctx.warning(f"refused proton_send_calendar_invite summary={params.summary!r}: acknowledged=false")
@@ -1590,10 +1620,7 @@ async def proton_send_calendar_invite(params: SendCalendarInviteInput, ctx: Cont
             "message_id": msg["Message-ID"],
             "saved_to_sent": bool(appended_to),
             "note": append_note,
-            "next_step": (
-                "Open the message in Proton Mail and use the calendar controls to add it. "
-                "Keep the UID: updating or cancelling this event requires it with a higher sequence."
-            ),
+            "next_step": _calendar_next_step(params.method),
         }, indent=2)
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"

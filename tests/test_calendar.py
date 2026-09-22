@@ -197,7 +197,16 @@ class TestSendCalendarInviteInput:
 
     def test_minimal_input_validates(self):
         p = pbm.SendCalendarInviteInput(**self._kw())
-        assert p.method == "REQUEST" and p.sequence == 0 and p.uid is None
+        assert p.sequence == 0 and p.uid is None
+
+    def test_default_method_is_publish(self):
+        # PUBLISH is the only method Proton accepts from your own address.
+        assert pbm.SendCalendarInviteInput(**self._kw()).method == "PUBLISH"
+
+    def test_scheduling_methods_are_still_accepted_by_the_model(self):
+        # Retained deliberately in case Proton's handling changes.
+        for m in ("REQUEST", "CANCEL"):
+            assert pbm.SendCalendarInviteInput(**self._kw(method=m)).method == m
 
     def test_acknowledged_is_required(self):
         with pytest.raises(ValidationError):
@@ -214,3 +223,19 @@ class TestSendCalendarInviteInput:
     def test_negative_sequence_is_rejected(self):
         with pytest.raises(ValidationError):
             pbm.SendCalendarInviteInput(**self._kw(sequence=-1))
+
+
+class TestCalendarNextStep:
+    def test_publish_tells_the_operator_to_click_the_button(self):
+        msg = pbm._calendar_next_step("PUBLISH")
+        assert "Add to Proton Calendar" in msg
+
+    def test_publish_does_not_promise_updates(self):
+        msg = pbm._calendar_next_step("PUBLISH").lower()
+        assert "cannot later be updated" in msg
+        assert "higher sequence" not in msg
+
+    @pytest.mark.parametrize("method", ["REQUEST", "CANCEL"])
+    def test_scheduling_methods_are_flagged_as_expected_to_fail(self, method):
+        msg = pbm._calendar_next_step(method)
+        assert "Invalid response" in msg and "PUBLISH" in msg
