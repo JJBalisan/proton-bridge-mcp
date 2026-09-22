@@ -53,15 +53,16 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -732,6 +733,45 @@ class SendEmailInput(_Base):
     )
 
 
+class SendCalendarInviteInput(_Base):
+    summary: str = Field(..., min_length=1, description="Event title.")
+    start: str = Field(..., description="ISO-8601 start. Naive values are read as local time.")
+    end: Optional[str] = Field(default=None, description="ISO-8601 end; defaults to start + duration_minutes.")
+    duration_minutes: Optional[int] = Field(default=None, ge=1, le=10080)
+    all_day: bool = Field(default=False, description="All-day event; DTEND is exclusive.")
+    location: Optional[str] = Field(default=None)
+    description: Optional[str] = Field(default=None)
+    reminder_minutes: Optional[int] = Field(default=None, ge=0, le=40320)
+    uid: Optional[str] = Field(
+        default=None,
+        description=(
+            "Stable event identifier. Omit to mint a new one for a new event. "
+            "To update or cancel, pass the UID returned by the original send."
+        ),
+    )
+    sequence: int = Field(
+        default=0, ge=0,
+        description="Revision counter. Must strictly increase for a client to accept a change.",
+    )
+    method: Literal["REQUEST", "PUBLISH", "CANCEL"] = Field(
+        default="REQUEST",
+        description=(
+            "REQUEST offers RSVP controls; PUBLISH is a plain add-to-calendar "
+            "import; CANCEL withdraws a previously sent UID."
+        ),
+    )
+    save_to_sent: bool = Field(default=True)
+    acknowledged: bool = Field(
+        ...,
+        description=(
+            "REQUIRED. Set true ONLY when the operator explicitly instructed "
+            "this send. The invite is always addressed to the operator's own "
+            "Bridge address, but it still leaves the machine via SMTP and "
+            "mutates a calendar, so the same anti-injection gate applies."
+        ),
+    )
+
+
 class CreateDraftInput(_Base):
     to: List[str] = Field(..., min_length=1)
     subject: str = Field(..., min_length=1)
@@ -809,6 +849,160 @@ def _build_email(*, sender: str, to: List[str], subject: str,
     msg.set_content(body_text or "")
     if body_html:
         msg.add_alternative(body_html, subtype="html")
+    return msg
+
+
+# --------------------------------------------------------------------------- #
+# iCalendar (RFC 5545) construction for self-addressed calendar invites
+# --------------------------------------------------------------------------- #
+ICS_PRODID = "-//proton-bridge-mcp//self-invite//EN"
+
+
+def _ics_escape(value: str) -> str:
+    """Escape a TEXT value per RFC 5545 3.3.11."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace("\r", "\\n")
+    )
+
+
+def _ics_fold(line: str) -> str:
+    """Fold a content line to <=75 octets (RFC 5545 3.1).
+
+    Folds on character boundaries so multi-byte UTF-8 is never split;
+    continuation lines begin with a single space, which costs one octet.
+    """
+    if len(line.encode("utf-8")) <= 75:
+        return line
+    parts: List[str] = []
+    chunk = ""
+    used = 0
+    limit = 75
+    for ch in line:
+        size = len(ch.encode("utf-8"))
+        if used + size > limit:
+            parts.append(chunk)
+            chunk = ""
+            used = 0
+            limit = 74  # continuation lines carry a leading space
+        chunk += ch
+        used += size
+    parts.append(chunk)
+    return "\r\n ".join(parts)
+
+
+def _ics_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _parse_dt(value: str) -> datetime:
+    """Parse an ISO-8601 instant. Naive values are read as local time."""
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as e:
+        raise ValueError(f"Not an ISO-8601 datetime: {value!r}") from e
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt
+
+
+def _build_ics(*, organizer: str, summary: str, start: str, end: Optional[str],
+               all_day: bool, duration_minutes: Optional[int],
+               location: Optional[str], description: Optional[str],
+               uid: str, sequence: int, method: str,
+               reminder_minutes: Optional[int]) -> str:
+    """Render a single-VEVENT calendar object.
+
+    UID is caller-supplied so updates and cancellations address the same
+    event; DTSTAMP is regenerated per send and SEQUENCE must increase for a
+    client to accept a revision.
+    """
+    lines: List[str] = [
+        "BEGIN:VCALENDAR",
+        f"PRODID:{ICS_PRODID}",
+        "VERSION:2.0",
+        "CALSCALE:GREGORIAN",
+        f"METHOD:{method}",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{_ics_utc(datetime.now(timezone.utc))}",
+        f"SEQUENCE:{sequence}",
+    ]
+
+    if all_day:
+        sd = _parse_dt(start).date()
+        ed = _parse_dt(end).date() if end else sd + timedelta(days=1)
+        if ed <= sd:
+            ed = sd + timedelta(days=1)
+        lines.append(f"DTSTART;VALUE=DATE:{sd.strftime('%Y%m%d')}")
+        lines.append(f"DTEND;VALUE=DATE:{ed.strftime('%Y%m%d')}")
+    else:
+        sdt = _parse_dt(start)
+        if end:
+            edt = _parse_dt(end)
+        else:
+            edt = sdt + timedelta(minutes=duration_minutes or 60)
+        if edt <= sdt:
+            raise ValueError("Event end must be after its start.")
+        lines.append(f"DTSTART:{_ics_utc(sdt)}")
+        lines.append(f"DTEND:{_ics_utc(edt)}")
+
+    lines.append(f"SUMMARY:{_ics_escape(summary)}")
+    if location:
+        lines.append(f"LOCATION:{_ics_escape(location)}")
+    if description:
+        lines.append(f"DESCRIPTION:{_ics_escape(description)}")
+
+    lines.append(f"ORGANIZER;CN={_ics_escape(organizer)}:mailto:{organizer}")
+    lines.append(
+        "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;"
+        f"PARTSTAT={'NEEDS-ACTION' if method == 'REQUEST' else 'ACCEPTED'};"
+        f"RSVP={'TRUE' if method == 'REQUEST' else 'FALSE'}:mailto:{organizer}"
+    )
+
+    if method == "CANCEL":
+        lines.append("STATUS:CANCELLED")
+    else:
+        lines.append("STATUS:CONFIRMED")
+        lines.append("TRANSP:OPAQUE")
+
+    if reminder_minutes is not None and method != "CANCEL":
+        lines += [
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:{_ics_escape(summary)}",
+            f"TRIGGER:-PT{int(reminder_minutes)}M",
+            "END:VALARM",
+        ]
+
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(_ics_fold(ln) for ln in lines) + "\r\n"
+
+
+def _build_calendar_email(*, sender: str, subject: str, body_text: str,
+                          ics: str, method: str) -> EmailMessage:
+    """Wrap an ICS payload as a self-addressed invite.
+
+    The calendar object is carried twice on purpose: as a text/calendar
+    alternative body part (what mail clients read to offer RSVP controls)
+    and as a .ics attachment (the fallback import path).
+    """
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = sender
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid()
+    msg.set_content(body_text)
+    msg.add_alternative(ics, subtype="calendar", params={"method": method, "charset": "UTF-8"})
+    msg.add_attachment(
+        ics.encode("utf-8"), maintype="text", subtype="calendar",
+        filename="invite.ics", params={"method": method, "charset": "UTF-8"},
+    )
     return msg
 
 
@@ -1301,6 +1495,105 @@ async def proton_send_email(params: SendEmailInput, ctx: Context) -> str:
             "subject": params.subject,
             "saved_to_sent": bool(appended_to),
             "note": append_note,
+        }, indent=2)
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
+@mcp.tool(
+    name="proton_send_calendar_invite",
+    annotations={"title": "Send a Proton calendar invite to yourself", "readOnlyHint": False,
+                 "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+async def proton_send_calendar_invite(params: SendCalendarInviteInput, ctx: Context) -> str:
+    """Mail an iCalendar invite to your own address so Proton can add it.
+
+    Proton Calendar exposes no CalDAV endpoint, so this is the only write
+    path that does not involve a reverse-engineered API: the event travels
+    as a text/calendar part, and Proton Mail renders the controls that put
+    it on the calendar. The recipient is forced to the operator's own
+    address -- this tool cannot invite anyone else.
+    """
+    if not params.acknowledged:
+        await ctx.warning(f"refused proton_send_calendar_invite summary={params.summary!r}: acknowledged=false")
+        return _refused_unack("proton_send_calendar_invite")
+    try:
+        sender = _sender(None)
+        self_addr = parseaddr(sender)[1]
+        uid = params.uid or f"{uuid.uuid4()}@proton-bridge-mcp"
+
+        if params.method == "CANCEL" and not params.uid:
+            return json.dumps({
+                "status": "refused",
+                "reason": "cancel_requires_uid",
+                "message": "CANCEL must address an existing event: pass the UID from the original send.",
+            }, indent=2)
+
+        ics = _build_ics(
+            organizer=self_addr, summary=params.summary, start=params.start,
+            end=params.end, all_day=params.all_day,
+            duration_minutes=params.duration_minutes, location=params.location,
+            description=params.description, uid=uid, sequence=params.sequence,
+            method=params.method, reminder_minutes=params.reminder_minutes,
+        )
+
+        prefix = {"REQUEST": "Invitation", "PUBLISH": "Event", "CANCEL": "Cancelled"}[params.method]
+        subject = f"{prefix}: {params.summary}"
+        body = (
+            f"{prefix}: {params.summary}\n"
+            f"Starts: {params.start}\n"
+            + (f"Ends: {params.end}\n" if params.end else "")
+            + (f"Location: {params.location}\n" if params.location else "")
+            + f"\nUID: {uid}\nSequence: {params.sequence}\n"
+        )
+
+        msg = _build_calendar_email(
+            sender=sender, subject=subject, body_text=body, ics=ics, method=params.method,
+        )
+        pw = _resolve_password()
+
+        def _smtp_send():
+            with smtplib.SMTP(BRIDGE_HOST, BRIDGE_SMTP_PORT, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=_ssl_context())
+                smtp.ehlo()
+                smtp.login(BRIDGE_USER, pw)
+                smtp.send_message(msg, from_addr=self_addr, to_addrs=[self_addr])
+
+        async with _smtp_lock:
+            await asyncio.to_thread(_smtp_send)
+        await ctx.info(f"sent calendar {params.method} uid={uid} seq={params.sequence}")
+
+        appended_to = None
+        append_note = ""
+        if params.save_to_sent:
+            def _op(client: imaplib.IMAP4):
+                sent = _find_mailbox(client, SENT_MAILBOX_CANDIDATES, r"\Sent")
+                typ, _ = client.append(
+                    _quote(sent), r"(\Seen)", imaplib.Time2Internaldate(datetime.now(timezone.utc)),
+                    bytes(msg.as_bytes()),
+                )
+                return sent if typ == "OK" else None
+            try:
+                appended_to = await _imap_call(_op)
+                append_note = f"Appended to {appended_to}" if appended_to else "Append failed"
+            except Exception as e:
+                append_note = f"Sent-folder append failed: {e}"
+
+        return json.dumps({
+            "status": "sent",
+            "method": params.method,
+            "uid": uid,
+            "sequence": params.sequence,
+            "summary": params.summary,
+            "to": self_addr,
+            "message_id": msg["Message-ID"],
+            "saved_to_sent": bool(appended_to),
+            "note": append_note,
+            "next_step": (
+                "Open the message in Proton Mail and use the calendar controls to add it. "
+                "Keep the UID: updating or cancelling this event requires it with a higher sequence."
+            ),
         }, indent=2)
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
