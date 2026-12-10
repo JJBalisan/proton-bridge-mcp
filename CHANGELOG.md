@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ## [Unreleased]
 
 ### Added
+- Windows support for credentials: on Windows, `_resolve_password()` reads the Bridge app-password from Windows Credential Manager (generic credential, target = `PROTON_BRIDGE_KEYCHAIN_SVC`, user = `PROTON_BRIDGE_USER`; falls back to the `keyring`-style `user@service` target) through `advapi32` via `ctypes`, so no new dependency. macOS still uses the Keychain; `PROTON_BRIDGE_PASS` remains the fallback on both. The not-found error names `cmdkey /generic:... /pass` on Windows. README has a Windows install section. Tests (12 new) cover the platform dispatch, the lookup order, and a real Credential Manager round trip that runs only on Windows.
+
+### Fixed
+- `requirements.txt` and `requirements-dev.txt` are now compiled with `uv pip compile --universal`, so they carry environment markers and include the Windows-only transitive deps (`colorama` via `click`, `pywin32` via `mcp`). Before, `pip install --require-hashes` failed on Windows because those deps had no pinned hashes. No pinned versions changed.
+
+### Added
 - `bandit` (Python SAST) and `pip-audit` (PyPA Advisory Database vulnerability scan) jobs in CI. `bandit` runs against the two source files (`proton_bridge_mcp.py`, `bootstrap.py`) with project-level configuration in `pyproject.toml [tool.bandit]`; the skip list is explicit and each entry is justified with a comment (B101 asserts, B110 cleanup-path try/except/pass, B404 subprocess import, B603 hardcoded-args subprocess, B606 hardcoded-args execv, B613 trojan-source — the last because the `_INVISIBLE_CHARS` regex literal *is* the trojan-source mitigation and necessarily contains the controls it strips). `pip-audit` audits both `requirements.txt` and `requirements-dev.txt` with `--strict` so unresolvable advisories fail the build rather than silently passing. Both tools are intentionally unpinned in the workflow — they're security tools whose value depends on staying current with new check categories. Tests are excluded from the bandit scan (assert and hardcoded test data are non-issues there).
 
 ### Documentation
