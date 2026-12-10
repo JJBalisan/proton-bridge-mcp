@@ -5,7 +5,7 @@
 # resolution including the runtime deps:
 #
 #     uv pip compile requirements.in requirements-dev.in \
-#         --generate-hashes --python-version 3.10 \
+#         --generate-hashes --universal --python-version 3.10 \
 #         -o requirements-dev.txt
 #
 # CI installs `requirements-dev.txt` for the test job; end-users continue to

@@ -116,7 +116,8 @@ TRASH_MAILBOX_CANDIDATES = ["Trash", "INBOX.Trash", "Bin", "Deleted Items"]
 
 
 # --------------------------------------------------------------------------- #
-# Credential resolution: Keychain > env var > error
+# Credential resolution: Keychain (macOS) / Credential Manager (Windows)
+#                        > env var > error
 # --------------------------------------------------------------------------- #
 def _keychain_password(service: str, account: str) -> Optional[str]:
     """Fetch a generic password from the macOS Keychain. Returns None if not found."""
@@ -136,20 +137,102 @@ def _keychain_password(service: str, account: str) -> Optional[str]:
         return None
 
 
+def _wincred_read(target: str) -> Optional[Tuple[str, str]]:
+    """Read a generic credential from the Windows Credential Manager.
+
+    Returns (UserName, password) or None when there is no such entry or
+    when not on Windows. Uses advapi32 through ctypes, so no extra
+    dependency. The blob is decoded as UTF-16-LE, which is how both
+    `cmdkey /generic` and the `keyring` package store it.
+    """
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class CREDENTIALW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME),
+            ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredReadW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(ctypes.POINTER(CREDENTIALW)),
+    ]
+    advapi32.CredReadW.restype = wintypes.BOOL
+    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    advapi32.CredFree.restype = None
+
+    pcred = ctypes.POINTER(CREDENTIALW)()
+    if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):  # 1 = CRED_TYPE_GENERIC
+        return None
+    try:
+        cred = pcred.contents
+        blob = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+        return (cred.UserName or "", blob.decode("utf-16-le"))
+    finally:
+        advapi32.CredFree(pcred)
+
+
+def _wincred_password(service: str, account: str) -> Optional[str]:
+    """Fetch the password for `account` from the Windows Credential Manager.
+
+    Looks up the entry the way the `keyring` package does: target `service`
+    when its UserName is `account`, else target "account@service". Returns
+    None if not found.
+    """
+    try:
+        hit = _wincred_read(service)
+        if hit and hit[0].casefold() == account.casefold():
+            return hit[1]
+        hit = _wincred_read(f"{account}@{service}")
+        if hit:
+            return hit[1]
+        return None
+    except Exception as e:
+        logger.debug("credential manager lookup failed: %s", e)
+        return None
+
+
 def _resolve_password() -> str:
+    on_windows = sys.platform == "win32"
+    store = "Windows Credential Manager" if on_windows else "Keychain"
     if BRIDGE_USER:
-        kc = _keychain_password(KEYCHAIN_SERVICE, BRIDGE_USER)
-        if kc:
-            logger.info("credentials: loaded from Keychain service=%s", KEYCHAIN_SERVICE)
-            return kc
+        lookup = _wincred_password if on_windows else _keychain_password
+        pw = lookup(KEYCHAIN_SERVICE, BRIDGE_USER)
+        if pw:
+            logger.info("credentials: loaded from %s service=%s", store, KEYCHAIN_SERVICE)
+            return pw
     env_pw = os.environ.get("PROTON_BRIDGE_PASS", "")
     if env_pw:
-        logger.warning("credentials: falling back to PROTON_BRIDGE_PASS env var (Keychain preferred)")
+        logger.warning("credentials: falling back to PROTON_BRIDGE_PASS env var (%s preferred)", store)
         return env_pw
+    who = BRIDGE_USER or "<your email>"
+    if on_windows:
+        how = (
+            "Store it in Windows Credential Manager with (prompts for the password):\n"
+            f"  cmdkey /generic:{KEYCHAIN_SERVICE} /user:{who} /pass\n"
+        )
+    else:
+        how = (
+            "Store it in Keychain with:\n"
+            f"  security add-generic-password -U -s {KEYCHAIN_SERVICE} -a {who} -w 'APP-PASSWORD'\n"
+        )
     raise RuntimeError(
-        "Proton Bridge password not found. Store it in Keychain with:\n"
-        f"  security add-generic-password -U -s {KEYCHAIN_SERVICE} -a {BRIDGE_USER or '<your email>'} -w 'APP-PASSWORD'\n"
-        "or set PROTON_BRIDGE_PASS in the MCP server env."
+        "Proton Bridge password not found. " + how
+        + "or set PROTON_BRIDGE_PASS in the MCP server env."
     )
 
 

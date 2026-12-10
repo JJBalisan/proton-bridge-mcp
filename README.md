@@ -48,7 +48,7 @@ Several other Proton MCP servers exist on GitHub. Most are functional and some h
 
 ## Prerequisites
 
-- macOS (Keychain integration is macOS-specific)
+- macOS, or Windows (see [Windows](#c-windows) below: the password goes in Windows Credential Manager instead of the Keychain)
 - Proton Mail Bridge installed, running, and logged in
 - Python 3.10 or later (tested on 3.10, 3.12, and 3.14). **Apple's `/usr/bin/python3` is 3.9 on current macOS and is not supported** — install a newer interpreter via Homebrew (`brew install python@3.12`) or python.org. The bootstrap script auto-detects a Homebrew Python 3.10+ and re-execs under it if you launch it from too old an interpreter, but the manual install path needs you to invoke a 3.10+ `python3` directly.
 - Bridge **username** (your email) and **app-password**, copied from Bridge → *Mailbox details*. This is **not** your Proton account password.
@@ -100,6 +100,35 @@ cd <install-path>/proton-bridge-mcp
 
 Then quit and relaunch Claude Desktop.
 
+### C. Windows
+
+`bootstrap.py`, `install.sh` and `setup_keychain.sh` are macOS-only. On Windows, from PowerShell:
+
+```powershell
+cd <install-path>\proton-bridge-mcp
+
+# 1. Create the venv and install hash-pinned dependencies
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
+
+# 2. Put the Bridge app-password in Windows Credential Manager
+#    (generic credential, target "proton_bridge_mcp", user = your username).
+#    /pass with no value makes cmdkey prompt for it, so it never lands in
+#    your shell history.
+cmdkey /generic:proton_bridge_mcp /user:you@example.com /pass
+
+# 3. Capture Bridge's TLS certificate (writes ~/.config/proton-bridge-mcp/cert.pem)
+.venv\Scripts\python.exe proton_bridge_mcp.py --learn-cert
+
+# 4. Register the server, e.g. for Claude Code (no password in the config):
+claude mcp add proton_bridge --scope user `
+  -e PROTON_BRIDGE_USER=you@example.com `
+  -e PROTON_BRIDGE_CERT_PATH=$HOME\.config\proton-bridge-mcp\cert.pem `
+  -- <install-path>\proton-bridge-mcp\.venv\Scripts\python.exe <install-path>\proton-bridge-mcp\proton_bridge_mcp.py
+```
+
+The server reads the entry the same way the `keyring` package does (target `proton_bridge_mcp` whose user is `PROTON_BRIDGE_USER`, else target `you@example.com@proton_bridge_mcp`), so an entry written by `keyring set proton_bridge_mcp you@example.com` works too. To delete it: `cmdkey /delete:proton_bridge_mcp`.
+
 ## Verifying
 
 In a new conversation, ask Claude:
@@ -123,7 +152,7 @@ All configuration is done via the `env` block in `claude_desktop_config.json`. S
 | `PROTON_BRIDGE_DEFAULT_FROM`      | no       | = `_USER`     | Used when sending if `from_addr` isn't specified per call.                             |
 | `PROTON_BRIDGE_CERT_PATH`         | no       | autoresolve   | Path to Bridge's TLS cert. The bootstrap captures it; otherwise `_locate_bridge_cert` searches well-known locations. |
 | `PROTON_BRIDGE_TLS_POLICY`        | no       | `pinned`      | Default: refuse to start unless Bridge's cert is found and verified. Set to `best_effort` to fall back to `CERT_NONE` on loopback (use for first-install diagnostics, not as a long-term posture). |
-| `PROTON_BRIDGE_KEYCHAIN_SVC`      | no       | `proton_bridge_mcp` | Keychain service name. Override only if you have multiple Bridge accounts.       |
+| `PROTON_BRIDGE_KEYCHAIN_SVC`      | no       | `proton_bridge_mcp` | Keychain service name (Credential Manager target on Windows). Override only if you have multiple Bridge accounts. |
 | `PROTON_BRIDGE_PASS`              | no       | —             | Direct password fallback. Avoid; prefer Keychain. Useful for headless / CI.            |
 | `PROTON_BRIDGE_LOG_LEVEL`         | no       | `INFO`        | Standard Python log level.                                                             |
 
